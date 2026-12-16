@@ -185,7 +185,17 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         return cache_seqlens
 
     def _batch_max_kv_len(self, forward_batch: ForwardBatch) -> int:
-        """Return the effective maximum KV length from the existing CPU mirror."""
+        """Return the effective maximum KV length.
+
+        Decode mirrorless replay uses the host allocated-length hint. That hint
+        already includes headroom, so the speculative offset is not added again.
+        Prefill and capture still read the CPU mirror.
+        """
+        if forward_batch.seq_lens_cpu is None:
+            hint = getattr(forward_batch, "max_seq_len_host", None)
+            if hint is None:
+                return self.max_kv_len
+            return min(int(hint), self.max_kv_len)
         max_seq_len = int(
             forward_batch.seq_lens_cpu[: forward_batch.batch_size].max().item()
         )
@@ -341,7 +351,9 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
         # --- update real_page_table metadata ---
         metadata.cache_lens_int32.copy_(cache_lens)
-        metadata.real_page_table[:, : page_table.shape[1]].copy_(page_table)
+        cols = min(page_table.shape[1], metadata.real_page_table.shape[1])
+        metadata.real_page_table[:, :cols].copy_(page_table[:, :cols])
+        metadata.real_page_table[:, cols:].fill_(0)
 
         # --- update kpool metadata ---
         if self.dsa_index_kpool > 1:

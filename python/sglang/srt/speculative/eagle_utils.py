@@ -1336,7 +1336,7 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     # kv_allocated_len (>= committed + decode-ahead, so it upper-bounds
     # every length attention can read next round) for the NPU backend's
     # D2H-free block-table gather sizing.
-    if batch.seq_lens_cpu is None:
+    if cur_kv_lens_cpu.numel() > 0:
         batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
 
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR

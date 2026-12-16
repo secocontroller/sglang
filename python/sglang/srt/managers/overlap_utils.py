@@ -725,6 +725,13 @@ class FutureMap:
                 self.publish_ready.wait()
         batch.seq_lens = self.new_seq_lens_buf[fi]
 
+        if _is_npu and batch.forward_mode.is_decode():
+            # Decode replay sizes the page table from max_seq_len_host.
+            # Prefill and extend still take the host mirror below.
+            batch.seq_lens_cpu = None
+            batch.seq_lens_sum = None
+            return
+
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
             # skip the .cpu() D2H. Downstream takes the GPU-only path.
