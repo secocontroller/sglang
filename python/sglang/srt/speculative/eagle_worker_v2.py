@@ -1392,7 +1392,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_correct_drafts, select_index, next_token_ids = (
                 batch_result.prepared_draft_extend_inputs
             )
-        elif batch_result.accept_lens.is_cuda:
+        elif (
+            batch_result.accept_lens.is_cuda
+            or batch_result.accept_lens.device.type == "npu"
+        ):
             from sglang.kernels.ops.speculative.eagle import prepare_draft_extend_inputs
 
             num_correct_drafts, select_index, next_token_ids = (
