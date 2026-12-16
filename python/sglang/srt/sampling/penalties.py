@@ -229,7 +229,7 @@ class PenaltyStatePool:
             self._write_pending()
 
     def _write_pending(self) -> None:
-        """Write the queued params and history resets with one copy."""
+        """Write the queued params and history resets."""
         tables = self.tables
         params = list(self.pending_params.values())
         histories = list(self.pending_init.values())
@@ -247,30 +247,31 @@ class PenaltyStatePool:
         for row, p in zip(stop_token_ids_cpu, params):
             row[: len(p.stop_token_ids)] = p.stop_token_ids
         history_indices_cpu = np.fromiter(self.pending_init, np.int64, len(histories))
-        segments = [
-            np.fromiter(self.pending_params, np.int64, len(params)),
-            values_cpu,
-            stop_token_ids_cpu,
-            history_indices_cpu,
-            np.asarray(lens_cpu, dtype=np.int64),
-            np.repeat(history_indices_cpu, lens_cpu),
-            np.fromiter((t for h in histories for t in h), np.int64, num_replays),
-        ]
+        param_indices_cpu = np.fromiter(self.pending_params, np.int64, len(params))
+        replay_indices_cpu = np.repeat(history_indices_cpu, lens_cpu)
+        replay_tokens_cpu = np.fromiter(
+            (t for h in histories for t in h), np.int64, num_replays
+        )
         self.pending_params.clear()
         self.pending_init.clear()
-        block = async_h2d_tensor(
-            torch.from_numpy(np.concatenate([s.ravel() for s in segments])),
-            self.device,
-        )
-        (
-            param_indices,
-            values,
-            stop_token_ids,
-            history_indices,
-            lens,
-            replay_indices,
-            replay_tokens,
-        ) = block.split([s.size for s in segments])
+        # Upload each segment as its own tensor rather than one fused block cut
+        # apart with split(): a view can start at an unaligned address, and NPU
+        # index-assign/index_copy kernels fault with "The address for VEC to
+        # access UB is not aligned" (EZ9999 aivec 340) on it. A separately
+        # allocated tensor carries an allocator-aligned base address. The
+        # segments are tiny, so the extra copies are negligible.
+        def _h2d(arr) -> torch.Tensor:
+            return async_h2d_tensor(
+                torch.from_numpy(np.ascontiguousarray(arr)), self.device
+            )
+
+        param_indices = _h2d(param_indices_cpu)
+        values = _h2d(values_cpu)
+        stop_token_ids = _h2d(stop_token_ids_cpu)
+        history_indices = _h2d(history_indices_cpu)
+        lens = _h2d(np.asarray(lens_cpu, dtype=np.int64))
+        replay_indices = _h2d(replay_indices_cpu)
+        replay_tokens = _h2d(replay_tokens_cpu)
 
         if params:
             values = values.view(4, -1).to(torch.int32)
