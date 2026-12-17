@@ -265,6 +265,11 @@ class AscendKDAAttnBackend(KDAAttnBackend):
     """
 
     supports_speculative_conv_state_snapshots: bool = False
+    # The shared KDA backend declares needs_cpu_seq_lens = False: decode
+    # kernels and graph replay read device lengths only, so this leaf may
+    # join mirrorless Eagle decode batches. Read by
+    # can_skip_eagle_decode_cpu_lens.
+    supports_mirrorless_eagle_decode: bool = True
 
     def __init__(self, model_runner):
         super().__init__(model_runner)

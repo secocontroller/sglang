@@ -2002,11 +2002,22 @@ class Scheduler(
             attn_backends = (self.tp_worker.model_runner.attn_backend,)
         needs_cpu_seq_lens = decide_needs_cpu_seq_lens(attn_backends)
         needs_confidence_relay = decide_needs_confidence_relay()
+        can_skip_decode_cpu_lens = False
+        if _is_npu:
+            # NPU-only import: the module pulls torch_npu at load time.
+            from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
+                can_skip_eagle_decode_cpu_lens,
+            )
+
+            can_skip_decode_cpu_lens = can_skip_eagle_decode_cpu_lens(
+                attn_backends, draft_worker=self.draft_worker
+            )
         self.future_map = self.spec_algorithm.create_future_map(
             self.device,
             self.req_to_token_pool,
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
+            can_skip_decode_cpu_lens=can_skip_decode_cpu_lens,
         )
 
         self._confidence_budget_prepare = None

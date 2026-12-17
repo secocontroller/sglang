@@ -324,6 +324,7 @@ class FutureMap:
         req_to_token_pool: ReqToTokenPool,
         needs_cpu_seq_lens: bool = True,
         needs_confidence_relay: bool = False,
+        can_skip_decode_cpu_lens: bool = False,
     ):
         # Bufs indexed by req_pool_idx; slot 0 mirrors KV padding row so
         # CUDA-graph padded batches (req_pool_idx == 0) are harmless.
@@ -333,6 +334,9 @@ class FutureMap:
         # full decision (per-backend flag + TBO / piecewise CG overrides).
         self.needs_cpu_seq_lens = needs_cpu_seq_lens
         self.needs_confidence_relay = needs_confidence_relay
+        # Ascend Eagle/NEXTN opt-in: decode-only batches with a fresh
+        # allocation bound may omit the host mirror.
+        self.can_skip_decode_cpu_lens = can_skip_decode_cpu_lens
         self.req_pool_size = req_to_token_pool.req_to_token.shape[0]
         # Kept for the mixed-tail late binding (reserved-slot gather).
         self.req_to_token = req_to_token_pool.req_to_token
@@ -724,6 +728,20 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         batch.seq_lens = self.new_seq_lens_buf[fi]
+
+        if (
+            self.can_skip_decode_cpu_lens
+            and batch.forward_mode.is_decode()
+            and not getattr(batch, "is_extend_in_batch", False)
+            and getattr(batch, "max_seq_len_host", None) is not None
+        ):
+            # Decode replay sizes page tables from the allocation bound;
+            # prefill and mixed extend still take the mirror below.
+            batch.seq_lens_cpu = None
+            batch.seq_lens_sum = None
+            if _DEBUG_ASSERT:
+                _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+            return
 
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
