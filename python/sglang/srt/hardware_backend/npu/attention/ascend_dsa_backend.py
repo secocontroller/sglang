@@ -128,6 +128,9 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             # Allocator pages own a whole index page; attention still reads
             # 128-token physical KV pages. Metadata inherits this value.
             self.page_size //= self.dsa_index_kpool
+            self.max_num_pages = (
+                self.max_kv_len + self.page_size - 1
+            ) // self.page_size
 
     def _create_forward_metadata(self) -> AscendDSAForwardMetadata:
         return AscendDSAForwardMetadata(page_size=self.page_size)
@@ -219,10 +222,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         # --- prepare real_page_table metadata ---
         metadata.cache_lens_int32 = cache_lens
         if capture:
-            max_num_pages = max(
-                page_table.shape[1],
-                self.max_kv_len // self.page_size,
-            )
+            max_num_pages = max(page_table.shape[1], self.max_num_pages)
             metadata.real_page_table = torch.zeros(
                 (batch, max_num_pages), dtype=torch.int32, device=device
             )
