@@ -221,7 +221,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         if capture:
             max_num_pages = max(
                 page_table.shape[1],
-                self.max_kv_len // self.page_size,
+                (self.max_kv_len + self.page_size - 1) // self.page_size,
             )
             metadata.real_page_table = torch.zeros(
                 (batch, max_num_pages), dtype=torch.int32, device=device
