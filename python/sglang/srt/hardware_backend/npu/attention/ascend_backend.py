@@ -567,10 +567,20 @@ class AscendAttnBackend(AttentionBackend):
         )
 
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
-            # FIA host IntArrays consume the CPU mirror; keep it on instead of
-            # crashing later. Hybrid SWA is allowed through for dsv4 experiments.
-            if self.use_fia and not (
-                self.use_quant_flash_attn or self.use_flash_mla or self.use_paged_mtp
+            # FIA host IntArrays and DCP paths consume the CPU mirror; keep it
+            # on instead of crashing later. Hybrid SWA is allowed through for
+            # dsv4 experiments.
+            if (
+                (
+                    self.use_fia
+                    and not (
+                        self.use_quant_flash_attn
+                        or self.use_flash_mla
+                        or self.use_paged_mtp
+                    )
+                )
+                or self.dsa_dcp_target
+                or self.dense_mla_dcp_target
             ):
                 logger.warning(
                     "SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0 is ignored: "

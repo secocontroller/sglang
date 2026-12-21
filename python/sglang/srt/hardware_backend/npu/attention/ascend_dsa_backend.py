@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.configs.model_config import get_dsa_index_kpool
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMultiStepDraftBackend,
@@ -26,6 +27,7 @@ from sglang.srt.layers.cp.padding import pad_local_rows
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -114,8 +116,25 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__(model_runner, speculative_step_id=speculative_step_id)
-        # Physical page-table sizing still uses the existing host length mirror.
-        self.needs_cpu_seq_lens = True
+        # Opt out of the host length mirror only for verified Eagle topk=1
+        # configs when SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0. The base
+        # gate already keeps the mirror for DCP targets.
+        spec = get_spec()
+        spec_algorithm = model_runner.spec_algorithm
+        allow_mirrorless = (
+            not self.needs_cpu_seq_lens
+            and not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get()
+            and not self.use_fia
+            and not self.is_hybrid_swa
+            and not self.use_quant_flash_attn
+            and not self.enable_sparsity_driven_kv_offload
+            and not spec.enable_multi_layer_eagle
+            # is_eagle() also matches FROZEN_KV_MTP, which is not verified here.
+            and spec_algorithm.is_eagle()
+            and not spec_algorithm.is_frozen_kv_mtp()
+            and (spec.speculative_eagle_topk or 1) == 1
+        )
+        self.needs_cpu_seq_lens = not allow_mirrorless
         hf_config = model_runner.model_config.hf_config
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
 
@@ -188,7 +207,22 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         return cache_seqlens
 
     def _batch_max_kv_len(self, forward_batch: ForwardBatch) -> int:
-        """Return the effective maximum KV length from the existing CPU mirror."""
+        """Max KV length for page-table gathers: mirror + speculative offset,
+        or the decode allocation bound when mirrorless."""
+        if forward_batch.seq_lens_cpu is None:
+            hint = getattr(forward_batch, "max_seq_len_host", None)
+            if hint is None:
+                return self.max_kv_len
+            if int(hint) > self.max_kv_len:
+                # Unreachable: alloc_for_spec_decode raises on the same
+                # constraint first. Clamping would truncate the gather.
+                raise RuntimeError(
+                    f"Mirrorless decode allocation bound ({hint}) exceeds the "
+                    f"req_to_token row width ({self.max_kv_len}); the row width "
+                    "(get_req_to_token_row_width) must cover the decode-ahead "
+                    "and its page rounding."
+                )
+            return int(hint)
         max_seq_len = int(
             forward_batch.seq_lens_cpu[: forward_batch.batch_size].max().item()
         )
@@ -341,7 +375,12 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
         # --- update real_page_table metadata ---
         metadata.cache_lens_int32.copy_(cache_lens)
-        metadata.real_page_table[:, : page_table.shape[1]].copy_(page_table)
+        # Copy live pages, then zero the tail: replay reads the whole fixed
+        # buffer, and a longer previous batch would leave stale page IDs.
+        src_cols = page_table.shape[1]
+        metadata.real_page_table[:, :src_cols].copy_(page_table)
+        if src_cols < metadata.real_page_table.shape[1]:
+            metadata.real_page_table[:, src_cols:].fill_(0)
 
         # --- update kpool metadata ---
         if self.dsa_index_kpool > 1:
