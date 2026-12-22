@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.moe.mega_moe import use_mega_moe_xql
 from sglang.srt.runtime_context import get_buffer, get_forward
 
 
@@ -38,11 +39,11 @@ class MegaMoEForward:
         return x.contiguous(), ids.int().contiguous(), weights.float().contiguous(), None
 
 
-def shared_expert_args(shared, config, format_cast):
+def shared_expert_args(shared, config, format_cast=None):
     """Restore [1, N, K] weights and [1, N, K/64, 2] paired E8M0 scales.
 
-    Keep the linear views for unfused calls. Apply the routed path's NZ
-    conversion so both sets of weights use the same format.
+    Keep the linear views for unfused calls. Match the routed weight format:
+    ND for XQL, or the CANN path's format conversion when supplied.
     """
     gate_up, down = shared.gate_up_proj, shared.down_proj
     # The MXFP8 loader replaces the Parameters when reloading a checkpoint.
@@ -54,8 +55,12 @@ def shared_expert_args(shared, config, format_cast):
         getattr(down, "weight_scale_inv", None),
     )
     cached = getattr(shared, "_mega_moe_cache", None)
-    if cached is not None and all(a is b for a, b in zip(sources, cached[0])):
-        return cached[1]
+    if (
+        cached is not None
+        and format_cast is cached[1]
+        and all(a is b for a, b in zip(sources, cached[0]))
+    ):
+        return cached[2]
 
     hidden = config.hidden_size
     inter = config.intermediate_size_per_partition
@@ -80,9 +85,9 @@ def shared_expert_args(shared, config, format_cast):
         sf = scale.transpose(0, 1).unsqueeze(0)
         if not w.is_contiguous() or not sf.is_contiguous():
             raise ValueError(f"Expected transposed shared MXFP8 projection {i}")
-        args[f"shared_l{i}_weights"] = [format_cast(w)]
+        args[f"shared_l{i}_weights"] = [w if format_cast is None else format_cast(w)]
         args[f"shared_l{i}_weights_sf"] = [sf.view(torch.float8_e8m0fnu)]
-    shared._mega_moe_cache = (sources, args)
+    shared._mega_moe_cache = (sources, format_cast, args)
     return args
 
 
@@ -150,7 +155,8 @@ def try_mega_moe_forward(moe, hidden_states, forward_batch) -> torch.Tensor | No
             or shared.swiglu_limit != config.swiglu_limit
         ):
             raise ValueError("MegaMoE requires matching routed and shared SwiGLU")
-        args = shared_expert_args(shared, config, npu_format_cast)
+        format_cast = None if use_mega_moe_xql() else npu_format_cast
+        args = shared_expert_args(shared, config, format_cast)
 
     with get_forward().scoped(npu_mega_moe_forward=MegaMoEForward(args, fast_prep)):
         if not shared_enabled:

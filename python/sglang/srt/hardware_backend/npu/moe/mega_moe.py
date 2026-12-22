@@ -24,11 +24,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 
 
 def use_mega_moe_xql() -> bool:
-    # The XQL provider does not accept shared expert weights.
-    return (
-        envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get()
-        and not envs.SGLANG_ENABLE_NPU_MEGA_MOE_SHARED.get()
-    )
+    return envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get()
 
 
 def _mega_moe_ops():
@@ -87,6 +83,10 @@ def _mega_moe_xql(
     x_active_mask,
     activation,
     activation_clamp=None,
+    shared_l1_weights=None,
+    shared_l2_weights=None,
+    shared_l1_weights_sf=None,
+    shared_l2_weights_sf=None,
     **options,
 ):
     from npu_ops_transformer.ops.mega_moe import mega_moe
@@ -97,6 +97,14 @@ def _mega_moe_xql(
         raise ValueError(
             "The XQL MXFP8 kernel requires bias-free experts and no active mask"
         )
+    shared_args = {}
+    if shared_l1_weights is not None:
+        shared_args = {
+            "l1_weights_shared": shared_l1_weights,
+            "l2_weights_shared": shared_l2_weights,
+            "l1_weights_shared_sf": shared_l1_weights_sf,
+            "l2_weights_shared_sf": shared_l2_weights_sf,
+        }
     return mega_moe(
         x,
         topk_ids,
@@ -106,6 +114,7 @@ def _mega_moe_xql(
         sym_buffer,
         l1_weights_sf=l1_weights_sf,
         l2_weights_sf=l2_weights_sf,
+        **shared_args,
     )
 
 
