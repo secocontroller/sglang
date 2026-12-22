@@ -777,9 +777,48 @@ class AscendAttnBackend(AttentionBackend):
                     .contiguous()
                 )
         elif not dense_mla_dcp_partial:
+            # Mirrorless eager: there is no CPU mirror to slice with, so bound
+            # the page-table gather by the scheduler's host-side allocation
+            # hint, mirroring the replay branch in _apply_cuda_graph_metadata.
+            # alloc_for_spec_decode publishes the hint as the page-rounded max
+            # of the next-step KV lengths; the speculative offsets below are
+            # the same conservative widening the replay branch applies (they
+            # can push the bound past the row, hence the clamp). A full-width
+            # gather hands attention the unallocated tail of req_to_token
+            # (zero = page 0).
+            if self.is_hybrid_swa:
+                raise NotImplementedError(
+                    "Mirrorless eager does not build block_tables_swa; "
+                    "hybrid-SWA models must keep the CPU mirror."
+                )
+            hint = None
+            if forward_batch.seq_lens_cpu is None:
+                hint = getattr(forward_batch, "max_seq_len_host", None)
+            if hint is not None:
+                assert (
+                    self.speculative_num_draft_tokens is not None
+                ), "max_seq_len_host is only published by spec-decode scheduling"
+                bound = int(hint)
+                if (
+                    forward_batch.forward_mode.is_target_verify()
+                    and not _is_dflash_verify(forward_batch.spec_info)
+                ):
+                    bound += self.speculative_num_draft_tokens
+                elif (
+                    forward_batch.forward_mode.is_decode_or_idle()
+                    and forward_batch.spec_info is not None
+                ):
+                    bound += self.speculative_step_id + 1
+                else:
+                    # draft-extend and any other spec mode: base + draft block
+                    bound += self.speculative_num_draft_tokens
+                bound = min(bound, self.max_kv_len)
+            else:
+                # No host hint available: keep the legacy full-width gather.
+                bound = self.max_kv_len
             self.forward_metadata.block_tables = (
                 self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, :: self.page_size
+                    forward_batch.req_pool_indices, : bound : self.page_size
                 ]
                 // self.page_size
             )
@@ -828,12 +867,20 @@ class AscendAttnBackend(AttentionBackend):
 
         if forward_batch.forward_mode.is_target_verify():
             spec_algorithm = forward_batch.spec_algorithm
-            if (
-                spec_algorithm is None or not spec_algorithm.is_dflash_family()
-            ) and self.forward_metadata.seq_lens_cpu_int is not None:
-                self.forward_metadata.seq_lens_cpu_int += int(
-                    forward_batch.spec_info.draft_token_num
-                )
+            if spec_algorithm is None or not spec_algorithm.is_dflash_family():
+                if self.forward_metadata.seq_lens_cpu_int is not None:
+                    self.forward_metadata.seq_lens_cpu_int += int(
+                        forward_batch.spec_info.draft_token_num
+                    )
+                else:
+                    # Mirrorless verify: apply the draft block to the device
+                    # lengths too (mirrors the CPU branch above and the graph
+                    # replay path). Without it attention under-reads the KV
+                    # that verify queries must attend to.
+                    self.forward_metadata.seq_lens = (
+                        self.forward_metadata.seq_lens
+                        + int(forward_batch.spec_info.draft_token_num)
+                    )
         elif (
             forward_batch.forward_mode.is_decode_or_idle()
             and forward_batch.spec_info is not None
