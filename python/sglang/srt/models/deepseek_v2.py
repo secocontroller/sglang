@@ -1048,6 +1048,18 @@ class DeepseekV2MoE(nn.Module):
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
 
+        self._npu_finegrained_stream = None
+        if (
+            _is_npu
+            and getattr(config, "model_type", None) == "glm5_next_text"
+            and envs.SGLANG_NPU_FINE_GRAINED_SHARED_EXPERT.get()
+        ):
+            from sglang.srt.hardware_backend.npu.moe.finegrain_shared import (
+                get_shared_stream,
+            )
+
+            self._npu_finegrained_stream = get_shared_stream()
+
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":
                 raise RuntimeError(
@@ -1159,7 +1171,18 @@ class DeepseekV2MoE(nn.Module):
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
-            if self._can_dual_stream_graph(hidden_states):
+            if self._can_npu_finegrained(hidden_states, skip_shared_experts):
+                return self.forward_npu_finegrained(
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    input_ids,
+                    input_ids_global=input_ids_global,
+                    skip_shared_experts=skip_shared_experts,
+                    use_vision_topk=use_vision_topk,
+                    return_moe_output=return_moe_output,
+                    leave_output_sum=leave_output_sum,
+                )
+            elif self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 if leave_output_sum:
                     routed, shared = dsv4_flashinfer_moe_dual_stream_outputs(
@@ -1453,6 +1476,7 @@ class DeepseekV2MoE(nn.Module):
         gemm_output_zero_allocator: BumpAllocator,
         input_ids_global: Optional[torch.Tensor],
         use_vision_topk: bool,
+        _finegrained_schedule=None,
     ):
         # router_logits: (num_tokens, n_experts)
         if _is_hip:
@@ -1465,6 +1489,8 @@ class DeepseekV2MoE(nn.Module):
         else:
             router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
             router_logits_partials = None
+        if _finegrained_schedule is not None:
+            _finegrained_schedule.after_router_gate()
         topk_kwargs = (
             {"input_ids": input_ids_global} if getattr(self, "is_hash", False) else {}
         )
@@ -1489,6 +1515,63 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
+    def _can_npu_finegrained(self, hidden_states, skip_shared_experts=False):
+        if (
+            self._npu_finegrained_stream is None
+            or hidden_states.shape[0] == 0
+            or self.shared_experts is None
+            or self.num_fused_shared_experts != 0
+            or skip_shared_experts
+            or self._enable_a2a_moe
+            or self._fuse_shared_experts_inside_sbo
+        ):
+            return False
+        from sglang.srt.hardware_backend.npu.moe.finegrain_shared import (
+            supports_finegrained,
+        )
+
+        return supports_finegrained(self, hidden_states)
+
+    def forward_npu_finegrained(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: BumpAllocator = None,
+        input_ids: Optional[torch.Tensor] = None,
+        input_ids_global: Optional[torch.Tensor] = None,
+        skip_shared_experts: bool = False,
+        use_vision_topk: bool = False,
+        return_moe_output: bool = False,
+        leave_output_sum: bool = False,
+    ) -> Union[torch.Tensor, MoEOutput]:
+        from sglang.srt.hardware_backend.npu.moe.finegrain_shared import (
+            SCHEDULE_ATTRIBUTE,
+            FineGrainedSharedSchedule,
+        )
+
+        schedule = None
+        if not use_vision_topk and self._can_npu_finegrained(hidden_states, skip_shared_experts):
+            if getattr(self.experts, SCHEDULE_ATTRIBUTE, None) is not None:
+                raise RuntimeError("Nested fine-grained shared expert scheduling is unsupported")
+            schedule = FineGrainedSharedSchedule(
+                self.shared_experts, self._npu_finegrained_stream, hidden_states
+            )
+            setattr(self.experts, SCHEDULE_ATTRIBUTE, schedule)
+        try:
+            return self.forward_normal(
+                hidden_states,
+                gemm_output_zero_allocator,
+                input_ids,
+                input_ids_global=input_ids_global,
+                skip_shared_experts=skip_shared_experts,
+                use_vision_topk=use_vision_topk,
+                return_moe_output=return_moe_output,
+                leave_output_sum=leave_output_sum,
+                _finegrained_schedule=schedule,
+            )
+        finally:
+            if schedule is not None:
+                delattr(self.experts, SCHEDULE_ATTRIBUTE)
+
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
@@ -1499,6 +1582,7 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        _finegrained_schedule=None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1521,6 +1605,7 @@ class DeepseekV2MoE(nn.Module):
                 not defer_shared
                 and not self._fuse_shared_experts_inside_sbo
                 and not skip_shared_experts
+                and _finegrained_schedule is None
             ):
                 shared_output = self._forward_shared_experts(
                     hidden_states,
@@ -1538,6 +1623,7 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     input_ids_global,
                     use_vision_topk,
+                    _finegrained_schedule=_finegrained_schedule,
                 )
         else:
             pre_quant_input = None
@@ -1600,12 +1686,16 @@ class DeepseekV2MoE(nn.Module):
             and hidden_states.shape[0] > 0
             and not self._fuse_shared_experts_inside_sbo
             and not skip_shared_experts
+            and _finegrained_schedule is None
         ):
             shared_output = self._forward_shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator,
                 pre_quant_input=pre_quant_input,
             )
+
+        if _finegrained_schedule is not None:
+            shared_output = _finegrained_schedule.result()
 
         if return_moe_output or leave_output_sum:
             return MoEOutput(

@@ -338,6 +338,11 @@ class AscendRunnerCore(MoeRunnerCore):
             )
         else:
             # --- w13 (gate & up) projection ---
+            shared_schedule = getattr(
+                self.config.layer, "_npu_finegrained_shared_schedule", None
+            )
+            if shared_schedule is not None:
+                shared_schedule.before_routed_gmm1()
             hidden_states = w13_kernel.apply(
                 quant_info,
                 x,
@@ -347,6 +352,8 @@ class AscendRunnerCore(MoeRunnerCore):
                 weight_prefix="w13",
                 group_list_type=group_list_type,
             )
+            if shared_schedule is not None:
+                shared_schedule.after_routed_gmm1()
 
             # --- Activation ---
             # Grouped-row activations require dispatch metadata.
@@ -368,6 +375,9 @@ class AscendRunnerCore(MoeRunnerCore):
                 hidden_states, pertoken_scale = self.activation._apply_activation(
                     hidden_states
                 )
+
+            if shared_schedule is not None:
+                shared_schedule.before_routed_gmm2()
 
         # --- w2 (down) projection ---
         hidden_states = self.config.layer.w2_kernel.apply(
