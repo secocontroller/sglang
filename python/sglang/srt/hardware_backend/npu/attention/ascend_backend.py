@@ -565,16 +565,6 @@ class AscendAttnBackend(AttentionBackend):
             isinstance(self.token_to_kv_pool, SWAKVPool)
             and self.token_to_kv_pool.swa_layer_nums > 0
         )
-        # Host-side consumers of the seq_lens CPU mirror (FIA, hybrid-SWA
-        # page mapping, MLA DCP, QFA); decode may go mirrorless only when
-        # none of them is active. Read by can_skip_eagle_decode_cpu_lens.
-        self.supports_mirrorless_eagle_decode = not (
-            self.use_fia
-            or self.is_hybrid_swa
-            or self.dsa_dcp_target
-            or self.dense_mla_dcp_target
-            or self.use_quant_flash_attn
-        )
 
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
             # FIA host IntArrays consume the CPU mirror; keep it on instead of

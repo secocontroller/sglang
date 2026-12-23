@@ -235,7 +235,6 @@ class SpeculativeAlgorithm(Enum):
         req_to_token_pool,
         needs_cpu_seq_lens: bool = True,
         needs_confidence_relay: bool = False,
-        can_skip_decode_cpu_lens: bool = False,
     ) -> FutureMap:
         from sglang.srt.managers.overlap_utils import FutureMap
 
@@ -245,7 +244,6 @@ class SpeculativeAlgorithm(Enum):
             req_to_token_pool,
             needs_cpu_seq_lens,
             needs_confidence_relay,
-            can_skip_decode_cpu_lens,
         )
 
     def build_disagg_draft_input(

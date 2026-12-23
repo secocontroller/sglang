@@ -2044,13 +2044,9 @@ class IndexerKPool(MultiPlatformOp):
         if metadata is None:
             return None
 
-        seq_lens_cpu = forward_batch.seq_lens_cpu
-        if seq_lens_cpu is None:
-            # Mirrorless eager path: one blocking D2H (graph replay skips
-            # this host code).
-            seq_lens_cpu = forward_batch.seq_lens.cpu()
+        assert forward_batch.seq_lens_cpu is not None
         mode = forward_batch.forward_mode
-        if mode.is_idle() or len(seq_lens_cpu) == 0 or x.shape[0] == 0:
+        if mode.is_idle() or len(forward_batch.seq_lens_cpu) == 0 or x.shape[0] == 0:
             return torch.full(
                 (x.shape[0], self.index_topk + self.index_kpool - 1),
                 -1,

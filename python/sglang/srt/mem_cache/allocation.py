@@ -949,20 +949,12 @@ def alloc_for_spec_decode(
     nxt_kv_lens_cpu: torch.Tensor,
     num_needed_tokens: int,
     batch: Optional[ScheduleBatch] = None,
-) -> int:
-    """Allocate the decode-ahead KV window; return its page-rounded max length.
-
-    Upper-bounds every length this round's attention can read; mirrorless
-    Ascend DSA sizes page-table gathers from it without a D2H sync.
-    """
+) -> None:
     # Nothing clamps the write below to the row: an allocation past it lands in
     # the next request's row.
     nxt_kv_lens_list = nxt_kv_lens_cpu.tolist()
     req_to_token_row_width = req_to_token_pool.row_width
-    page_size = tree_cache.token_to_kv_pool_allocator.page_size
     max_nxt_kv_len = max(nxt_kv_lens_list, default=0)
-    if page_size > 1:
-        max_nxt_kv_len = (max_nxt_kv_len + page_size - 1) // page_size * page_size
     if max_nxt_kv_len > req_to_token_row_width:
         raise RuntimeError(
             f"Speculative decode allocation ({max_nxt_kv_len}) exceeds the "
@@ -1026,4 +1018,3 @@ def alloc_for_spec_decode(
 
     for req, nxt_kv_len in zip(reqs, nxt_kv_lens_list, strict=True):
         req.kv.allocate_spec_decode(nxt_kv_len)
-    return max_nxt_kv_len

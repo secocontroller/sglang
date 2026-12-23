@@ -496,13 +496,12 @@ def eagle_prepare_for_verify(
     if not batch.forward_mode.is_idle():
         # Assign cache locations
         bs = len(batch.req_pool_indices)
-        # Prefer the decode allocation bound: covers the verify window and
-        # is not subject to overlap-lag on req.seqlen.
-        if getattr(batch, "max_seq_len_host", None) is None:
-            batch.max_seq_len_host = (
-                max((req.seqlen for req in batch.reqs), default=0)
-                + verify_input.draft_token_num
-            )
+        # Host upper bound of this batch's final KV lengths: bounds the
+        # backend's replay page-table copies in mirrorless mode without a D2H sync.
+        batch.max_seq_len_host = (
+            max((req.seqlen for req in batch.reqs), default=0)
+            + verify_input.draft_token_num
+        )
         batch.input_ids = verify_input.draft_token
         maybe_detect_oob(
             batch.input_ids,
@@ -1333,6 +1332,13 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
     nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
 
+    # Mirrorless opt-out: publish the host-side max of the page-aligned
+    # kv_allocated_len (>= committed + decode-ahead, so it upper-bounds
+    # every length attention can read next round) for the NPU backend's
+    # D2H-free block-table gather sizing.
+    if batch.seq_lens_cpu is None:
+        batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
+
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
     cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
@@ -1343,8 +1349,7 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     reqs = batch.reqs
     cur_kv_lens = cur_kv_lens_device
     nxt_kv_lens = nxt_kv_lens_device
-    # Page-aligned target: upper-bounds every length attention can read.
-    batch.max_seq_len_host = alloc_for_spec_decode(
+    alloc_for_spec_decode(
         tree_cache,
         req_to_token_pool,
         reqs=reqs,
